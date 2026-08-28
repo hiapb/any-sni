@@ -15,6 +15,7 @@ QUIC_FILTER_SERVICE_FILE="/etc/systemd/system/${QUIC_APP}.service"
 QUIC_FILTER_SOURCE_DIR="/usr/local/src/${QUIC_APP}"
 GO_VERSION="1.26.5"
 GO_TOOLCHAIN_ROOT="/opt/${APP}-go/${GO_VERSION}"
+GO_TMP_DIR=""
 CACHE_DIR="/var/cache/${APP}"
 LOG_DIR="/var/log/${APP}"
 LOGROTATE_FILE="/etc/logrotate.d/${APP}"
@@ -229,6 +230,13 @@ go_version_ok() {
   (( minor >= 26 ))
 }
 
+cleanup_go_tmp() {
+  if [[ -n ${GO_TMP_DIR:-} ]]; then
+    rm -rf -- "$GO_TMP_DIR"
+    GO_TMP_DIR=""
+  fi
+}
+
 ensure_go() {
   [[ $UDP_MODE != none ]] || return 0
   if go_version_ok go; then
@@ -240,7 +248,7 @@ ensure_go() {
     return 0
   fi
 
-  local arch archive checksum url tmp_dir
+  local arch archive checksum filename download_url downloaded=0
   case "$(uname -m)" in
     x86_64|amd64) arch=amd64; checksum=5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053 ;;
     aarch64|arm64) arch=arm64; checksum=fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49 ;;
@@ -249,18 +257,28 @@ ensure_go() {
   command -v curl >/dev/null 2>&1 || die "缺少 curl，无法下载 Go 工具链。"
   command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum，无法校验 Go 工具链。"
   command -v tar >/dev/null 2>&1 || die "缺少 tar，无法解压 Go 工具链。"
-  tmp_dir=$(mktemp -d)
-  trap 'rm -rf "$tmp_dir"' EXIT
-  archive="$tmp_dir/go${GO_VERSION}.linux-${arch}.tar.gz"
-  url="https://go.dev/dl/go${GO_VERSION}.linux-${arch}.tar.gz"
+  GO_TMP_DIR=$(mktemp -d)
+  trap cleanup_go_tmp EXIT
+  archive="$GO_TMP_DIR/go${GO_VERSION}.linux-${arch}.tar.gz"
+  filename="go${GO_VERSION}.linux-${arch}.tar.gz"
   info "正在安装 Go ${GO_VERSION}（仅用于构建补丁版 xboard-node）..."
-  curl -fL --retry 3 -o "$archive" "$url"
+  for download_url in \
+    "https://dl.google.com/go/${filename}" \
+    "https://go.dev/dl/${filename}" \
+    "https://golang.google.cn/dl/${filename}"; do
+    if curl -fL --retry 3 --connect-timeout 15 -o "$archive" "$download_url"; then
+      downloaded=1
+      break
+    fi
+    info "Go 下载地址不可用，正在尝试下一个镜像..."
+  done
+  (( downloaded == 1 )) || die "无法下载 Go ${GO_VERSION} 工具链，请检查服务器网络或 DNS。"
   printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c - >/dev/null
   rm -rf "$GO_TOOLCHAIN_ROOT"
   mkdir -p "$(dirname "$GO_TOOLCHAIN_ROOT")"
   tar -C "$(dirname "$GO_TOOLCHAIN_ROOT")" -xzf "$archive"
   mv "$(dirname "$GO_TOOLCHAIN_ROOT")/go" "$GO_TOOLCHAIN_ROOT"
-  rm -rf "$tmp_dir"
+  cleanup_go_tmp
   trap - EXIT
   GO_BIN="${GO_TOOLCHAIN_ROOT}/bin/go"
   go_version_ok "$GO_BIN" || die "Go 工具链安装后版本检查失败。"
