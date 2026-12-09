@@ -771,6 +771,7 @@ wait_for_xboard_udp() {
 }
 
 install_patched_xboard() {
+  local fallback_result=$1
   local built_bin current_bin current_sha previous_patched_sha=""
   local rollback_bin rollback_dropin patched_sha marker start_status=0 had_dropin=0
   current_bin=$(find_xboard_binary) ||
@@ -778,7 +779,6 @@ install_patched_xboard() {
   [[ $current_bin != *[[:space:]]* ]] || die "xboard-node 路径包含空白字符，无法安全处理。"
   XBOARD_BIN_PATH=$current_bin
 
-  build_patched_xboard
   built_bin="${XBOARD_SOURCE_DIR}/xboard-node.tls-sni"
   mkdir -p "$BASE_DIR"
   current_sha=$(sha256_file "$current_bin")
@@ -804,10 +804,9 @@ install_patched_xboard() {
   systemctl stop "$XBOARD_SERVICE"
   marker=$(xboard_hy2_marker_file "$NODE_PORT")
   rm -f "$marker"
-  install -m 0755 "$built_bin" "$current_bin"
-  systemctl daemon-reload
 
-  if ! systemctl start "$XBOARD_SERVICE"; then
+  if ! install -m 0755 "$built_bin" "$current_bin" ||
+    ! systemctl daemon-reload || ! systemctl start "$XBOARD_SERVICE"; then
     start_status=1
   else
     wait_for_xboard_udp || start_status=$?
@@ -829,7 +828,8 @@ install_patched_xboard() {
     systemctl start "$XBOARD_SERVICE" >/dev/null 2>&1 || true
     rm -f "$rollback_bin" "$rollback_dropin" "$marker"
     if (( start_status == 2 )); then
-      return 2
+      printf -v "$fallback_result" '%d' 1
+      return
     fi
     die "补丁版 xboard-node 未能监听 UDP ${NODE_PORT}，原二进制已经恢复。"
   fi
@@ -1071,31 +1071,36 @@ write_quic_traffic_patches() {
  
  	"github.com/sagernet/quic-go/internal/ackhandler"
  	"github.com/sagernet/quic-go/internal/handshake"
-@@ -141,4 +142,8 @@
+@@ -141,4 +142,10 @@
  	numNonAckElicitingAcks int
  
  	peekTimes int
 +
 +	adaptiveTrafficPadding atomic.Bool
 +	trafficPaddingBudget   protocol.ByteCount
++	trafficPaddingCap      protocol.ByteCount
++	trafficBacklog         float64
 +	trafficRand            rand.Rand
  }
-@@ -158,5 +163,7 @@
+@@ -158,5 +165,9 @@
  ) *packetPacker {
  	var b [16]byte
  	_, _ = crand.Read(b[:])
 +	var paddingSeed [16]byte
 +	_, _ = crand.Read(paddingSeed[:])
++	trafficRand := rand.New(rand.NewPCG(binary.BigEndian.Uint64(paddingSeed[:8]), binary.BigEndian.Uint64(paddingSeed[8:])))
++	trafficPaddingCap := protocol.ByteCount(768 + trafficRand.IntN(433))
  
  	return &packetPacker{
-@@ -171,5 +178,6 @@
+@@ -171,5 +182,7 @@
  		framer:              framer,
  		acks:                acks,
  		rand:                *rand.New(rand.NewPCG(binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:]))),
-+		trafficRand:         *rand.New(rand.NewPCG(binary.BigEndian.Uint64(paddingSeed[:8]), binary.BigEndian.Uint64(paddingSeed[8:]))),
++		trafficRand:         *trafficRand,
++		trafficPaddingCap:   trafficPaddingCap,
  		pnManager:           packetNumberManager,
  	}
-@@ -341,6 +345,8 @@
+@@ -341,6 +354,8 @@
  		initialPayload, handshakePayload, zeroRTTPayload, oneRTTPayload payload
  		oneRTTPacketNumber                                              protocol.PacketNumber
  		oneRTTPacketNumberLen                                           protocol.PacketNumberLen
@@ -1104,7 +1109,7 @@ write_quic_traffic_patches() {
  	)
  	// Try packing an Initial packet.
  	initialSealer, err := p.cryptoSetup.GetInitialSealer()
-@@ -402,9 +408,12 @@
+@@ -402,9 +417,14 @@
  			connID = p.getDestConnID()
  			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
  			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
@@ -1114,12 +1119,14 @@ write_quic_traffic_patches() {
  			if oneRTTPayload.length > 0 {
 -				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
 +				packetSize := p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
-+				oneRTTPadding = p.adaptivePadding(oneRTTPayload, packetSize, oneRTTMaxSize)
++				if !onlyAck && p.adaptiveTrafficPadding.Load() {
++					oneRTTPadding = p.adaptivePadding(oneRTTPayload, packetSize, oneRTTMaxSize, p.hasPendingData())
++				}
 +				size += packetSize + oneRTTPadding
  			}
  		} else if p.perspective == protocol.PerspectiveClient && !onlyAck { // 0-RTT packets can't contain ACK frames
  			var err error
-@@ -455,7 +464,7 @@
+@@ -455,7 +475,7 @@
  		}
  		packet.longHdrPackets = append(packet.longHdrPackets, longHdrPacket)
  	} else if oneRTTPayload.length > 0 {
@@ -1128,12 +1135,15 @@ write_quic_traffic_patches() {
  		if err != nil {
  			buffer.Release()
  			return nil, err
-@@ -498,11 +507,68 @@
+@@ -498,11 +518,78 @@
  		return shortHeaderPacket{}, errNothingToPack
  	}
  	kp := sealer.KeyPhase()
-+	packetSize := p.shortHeaderPacketLength(connID, pnLen, pl) + protocol.ByteCount(sealer.Overhead())
-+	padding := p.adaptivePadding(pl, packetSize, maxPacketSize)
++	var padding protocol.ByteCount
++	if !onlyAck && p.adaptiveTrafficPadding.Load() {
++		packetSize := p.shortHeaderPacketLength(connID, pnLen, pl) + protocol.ByteCount(sealer.Overhead())
++		padding = p.adaptivePadding(pl, packetSize, maxPacketSize, p.hasPendingData())
++	}
 +	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, padding, maxPacketSize, sealer, false, v)
  
 -	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
@@ -1143,51 +1153,58 @@ write_quic_traffic_patches() {
 +	p.adaptiveTrafficPadding.Store(true)
 +}
 +
-+func (p *packetPacker) adaptivePadding(pl payload, packetSize, maxPacketSize protocol.ByteCount) protocol.ByteCount {
-+	if !p.adaptiveTrafficPadding.Load() || p.perspective != protocol.PerspectiveServer || packetSize >= maxPacketSize {
++func (p *packetPacker) hasPendingData() bool {
++	return p.framer.HasData() ||
++		p.retransmissionQueue.HasData(protocol.Encryption1RTT) ||
++		(p.datagramQueue != nil && p.datagramQueue.Peek() != nil)
++}
++
++func (p *packetPacker) adaptivePadding(pl payload, packetSize, maxPacketSize protocol.ByteCount, pendingData bool) protocol.ByteCount {
++	if !p.adaptiveTrafficPadding.Load() || p.perspective != protocol.PerspectiveServer || pl.length == 0 {
 +		return 0
 +	}
-+	if len(pl.streamFrames) == 0 && !containsDatagramFrame(pl.frames) {
-+		return 0
-+	}
-+	if pl.length > 700 || pl.length == 0 {
++	if len(pl.streamFrames) == 0 && !containsApplicationDataFrame(pl.frames) {
 +		return 0
 +	}
 +
-+	p.trafficPaddingBudget += pl.length / 20
-+	if p.trafficPaddingBudget > 1200 {
-+		p.trafficPaddingBudget = 1200
++	// Smooth changes in the send queue over recent application packets.
++	const backlogWeight = 0.125
++	p.trafficBacklog *= 1 - backlogWeight
++	if pendingData {
++		p.trafficBacklog += backlogWeight
 +	}
-+	if p.trafficRand.IntN(100) >= 40 {
++	if packetSize >= maxPacketSize {
 +		return 0
 +	}
 +
-+	available := maxPacketSize - packetSize
-+	targets := [...]protocol.ByteCount{
-+		maxPacketSize * 5 / 8,
-+		maxPacketSize * 3 / 4,
-+		maxPacketSize * 7 / 8,
-+		maxPacketSize,
-+	}
-+	target := targets[p.trafficRand.IntN(len(targets))]
-+	if target <= packetSize {
++	// Limit new credit to 5% of eligible plaintext, even after rounding.
++	paddingRate := 0.05 - 0.025*p.trafficBacklog
++	credit := min(pl.length/20, protocol.ByteCount(float64(pl.length)*paddingRate))
++	p.trafficPaddingBudget = min(p.trafficPaddingCap, p.trafficPaddingBudget+credit)
++	available := min(maxPacketSize-packetSize, p.trafficPaddingBudget)
++	if available <= 0 {
 +		return 0
 +	}
 +
-+	padding := target - packetSize
-+	if padding > available {
-+		padding = available
++	budgetFraction := float64(p.trafficPaddingBudget) / float64(p.trafficPaddingCap)
++	chance := (0.25 + 0.50*budgetFraction) * (1 - 0.40*p.trafficBacklog)
++	if p.trafficRand.Float64() >= chance {
++		return 0
 +	}
-+	if padding > p.trafficPaddingBudget {
-+		padding = p.trafficPaddingBudget
-+	}
++
++	firstDraw := p.trafficRand.Float64()
++	secondDraw := p.trafficRand.Float64()
++	average := (firstDraw + secondDraw) / 2
++	share := average + p.trafficBacklog*(min(firstDraw, secondDraw)-average)
++	padding := protocol.ByteCount(float64(available) * share)
 +	p.trafficPaddingBudget -= padding
 +	return padding
 +}
 +
-+func containsDatagramFrame(frames []ackhandler.Frame) bool {
++func containsApplicationDataFrame(frames []ackhandler.Frame) bool {
 +	for _, frame := range frames {
-+		if _, ok := frame.Frame.(*wire.DatagramFrame); ok {
++		switch frame.Frame.(type) {
++		case *wire.DatagramFrame, *wire.StreamFrame:
 +			return true
 +		}
 +	}
@@ -1220,14 +1237,63 @@ PATCH
   cat >"$sing_quic_patch" <<'PATCH'
 --- a/hysteria2/service.go
 +++ b/hysteria2/service.go
-@@ -229,6 +229,7 @@
+@@ -9,6 +9,7 @@
+ 	"os"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/quic-go"
+@@ -175,7 +176,8 @@
+ 	connAccess    sync.Mutex
+ 	connDone      chan struct{}
+ 	connErr       error
+-	authenticated bool
++	authAccess    sync.Mutex
++	authenticated atomic.Bool
+ 	authUser      U
+ 	udpAccess     sync.RWMutex
+ 	udpConnMap    map[uint32]*udpPacketConn
+@@ -183,7 +185,9 @@
+ 
+ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+-		if s.authenticated {
++		s.authAccess.Lock()
++		defer s.authAccess.Unlock()
++		if s.authenticated.Load() {
+ 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+ 				UDPEnabled: !s.udpDisabled,
+ 				Rx:         s.receiveBPS,
+@@ -198,8 +202,6 @@
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+ 		}
+-		s.authUser = user
+-		s.authenticated = true
+ 		var rxAuto bool
+ 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
+ 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
+@@ -228,6 +230,9 @@
+ 			Rx:         s.receiveBPS,
  			RxAuto:     rxAuto,
  		})
- 		w.WriteHeader(protocol.StatusAuthOK)
++		s.authUser = user
 +		s.quicConn.EnableAdaptiveTrafficPadding()
++		s.authenticated.Store(true)
+ 		w.WriteHeader(protocol.StatusAuthOK)
  		if s.ctx.Done() != nil {
  			go func() {
- 				select {
+@@ -247,7 +252,7 @@
+ }
+ 
+ func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+-	if !s.authenticated || err != nil {
++	if !s.authenticated.Load() || err != nil {
+ 		return false, nil
+ 	}
+ 	if frameType != protocol.FrameTypeTCPRequest {
 PATCH
 }
 
@@ -1270,14 +1336,16 @@ import (
 
 	"github.com/sagernet/quic-go/internal/ackhandler"
 	"github.com/sagernet/quic-go/internal/protocol"
+	"github.com/sagernet/quic-go/internal/wire"
 )
 
 func TestAdaptivePaddingIsServerOnlyAndBudgeted(t *testing.T) {
 	newPacker := func(perspective protocol.Perspective, enabled bool) *packetPacker {
 		packer := &packetPacker{
-			perspective: perspective,
-			rand:        *rand.New(rand.NewPCG(1, 2)),
-			trafficRand: *rand.New(rand.NewPCG(3, 4)),
+			perspective:       perspective,
+			rand:              *rand.New(rand.NewPCG(1, 2)),
+			trafficRand:       *rand.New(rand.NewPCG(3, 4)),
+			trafficPaddingCap: 1200,
 		}
 		if enabled {
 			packer.enableAdaptiveTrafficPadding()
@@ -1288,30 +1356,111 @@ func TestAdaptivePaddingIsServerOnlyAndBudgeted(t *testing.T) {
 	data := payload{streamFrames: []ackhandler.StreamFrame{{}}, length: 200}
 	server := newPacker(protocol.PerspectiveServer, true)
 	var totalPadding protocol.ByteCount
+	var paddedPackets int
 	for range 100 {
-		padding := server.adaptivePadding(data, 500, 1200)
+		padding := server.adaptivePadding(data, 500, 1200, false)
 		if padding > 700 {
 			t.Fatalf("padding %d exceeded available packet space", padding)
 		}
+		if padding > 0 {
+			paddedPackets++
+		}
 		totalPadding += padding
+	}
+	if paddedPackets == 0 {
+		t.Fatal("eligible server packets were never padded")
 	}
 	if totalPadding > 1000 {
 		t.Fatalf("padding budget exceeded 5%% of application data: %d", totalPadding)
 	}
 
 	client := newPacker(protocol.PerspectiveClient, true)
-	if padding := client.adaptivePadding(data, 500, 1200); padding != 0 {
+	if padding := client.adaptivePadding(data, 500, 1200, false); padding != 0 {
 		t.Fatalf("client packet was padded by server policy: %d", padding)
 	}
 
 	disabled := newPacker(protocol.PerspectiveServer, false)
-	if padding := disabled.adaptivePadding(data, 500, 1200); padding != 0 {
+	if padding := disabled.adaptivePadding(data, 500, 1200, false); padding != 0 {
 		t.Fatalf("disabled policy padded packet: %d", padding)
 	}
 
 	ackOnly := newPacker(protocol.PerspectiveServer, true)
-	if padding := ackOnly.adaptivePadding(payload{length: 20}, 100, 1200); padding != 0 {
+	if padding := ackOnly.adaptivePadding(payload{length: 20}, 100, 1200, false); padding != 0 {
 		t.Fatalf("ACK-only packet was padded: %d", padding)
+	}
+
+	controlOnly := newPacker(protocol.PerspectiveServer, true)
+	controlPayload := payload{
+		frames: []ackhandler.Frame{{Frame: &wire.PingFrame{}}},
+		length: 1,
+	}
+	if padding := controlOnly.adaptivePadding(controlPayload, 100, 1200, false); padding != 0 {
+		t.Fatalf("control-only packet was padded: %d", padding)
+	}
+
+	largeApplicationData := newPacker(protocol.PerspectiveServer, true)
+	largePayload := payload{streamFrames: []ackhandler.StreamFrame{{}}, length: 701}
+	var largePadding protocol.ByteCount
+	for range 100 {
+		padding := largeApplicationData.adaptivePadding(largePayload, 800, 1200, false)
+		if padding > 400 {
+			t.Fatalf("large packet padding %d exceeded available space", padding)
+		}
+		largePadding += padding
+	}
+	if largePadding == 0 {
+		t.Fatal("eligible larger application packets were never padded")
+	}
+	if largePadding > 3505 {
+		t.Fatalf("large packet padding exceeded 5%% of application data: %d", largePadding)
+	}
+
+	fullPacket := newPacker(protocol.PerspectiveServer, true)
+	if padding := fullPacket.adaptivePadding(data, 1200, 1200, false); padding != 0 {
+		t.Fatalf("packet at maximum size was padded: %d", padding)
+	}
+
+	datagram := newPacker(protocol.PerspectiveServer, true)
+	datagramPayload := payload{
+		frames: []ackhandler.Frame{{Frame: &wire.DatagramFrame{}}},
+		length: 200,
+	}
+	var datagramPadding protocol.ByteCount
+	for range 100 {
+		datagramPadding += datagram.adaptivePadding(datagramPayload, 500, 1200, false)
+	}
+	if datagramPadding == 0 {
+		t.Fatal("eligible server datagrams were never padded")
+	}
+
+	retransmission := newPacker(protocol.PerspectiveServer, true)
+	retransmittedStreamPayload := payload{
+		frames: []ackhandler.Frame{{Frame: &wire.StreamFrame{}}},
+		length: 200,
+	}
+	var retransmissionPadding protocol.ByteCount
+	for range 100 {
+		retransmissionPadding += retransmission.adaptivePadding(retransmittedStreamPayload, 500, 1200, false)
+	}
+	if retransmissionPadding == 0 {
+		t.Fatal("eligible retransmitted server stream data was never padded")
+	}
+
+	backlogged := newPacker(protocol.PerspectiveServer, true)
+	intermittent := newPacker(protocol.PerspectiveServer, true)
+	var backloggedPadding protocol.ByteCount
+	var intermittentPadding protocol.ByteCount
+	for range 100 {
+		backloggedPadding += backlogged.adaptivePadding(data, 500, 1200, true)
+		intermittentPadding += intermittent.adaptivePadding(data, 500, 1200, false)
+	}
+	if intermittentPadding <= backloggedPadding {
+		t.Fatalf("intermittent traffic should adapt to more padding than a backlog: intermittent=%d backlog=%d", intermittentPadding, backloggedPadding)
+	}
+	previousBacklog := backlogged.trafficBacklog
+	backlogged.adaptivePadding(data, 500, 1200, false)
+	if backlogged.trafficBacklog <= 0 || backlogged.trafficBacklog >= previousBacklog {
+		t.Fatalf("the backlog estimate should decay gradually: previous=%v current=%v", previousBacklog, backlogged.trafficBacklog)
 	}
 }
 EOF
@@ -1432,13 +1581,10 @@ wait_for_configured_udp_backend() {
 }
 
 install_patched_standalone_singbox() {
-  local built_bin current_bin current_sha previous_patched_sha=""
+  local current_bin=$1 built_bin current_sha previous_patched_sha=""
   local rollback_bin rollback_dropin patched_sha had_dropin=0
-  current_bin=$(find_standalone_singbox_binary) || die "没有找到 sing-box 可执行文件。"
-  [[ $current_bin != *[[:space:]]* ]] || die "sing-box 路径包含空白字符，无法安全处理。"
   SINGBOX_BIN_PATH=$current_bin
 
-  build_patched_standalone_singbox "$current_bin"
   built_bin="${STANDALONE_SINGBOX_SOURCE_DIR}/sing-box.tls-sni"
   mkdir -p "$BASE_DIR"
   current_sha=$(sha256_file "$current_bin")
@@ -1461,9 +1607,9 @@ install_patched_standalone_singbox() {
 
   write_standalone_singbox_dropin
   systemctl stop "$SINGBOX_SERVICE"
-  install -m 0755 "$built_bin" "$current_bin"
-  systemctl daemon-reload
-  if ! systemctl start "$SINGBOX_SERVICE" || ! wait_for_configured_udp_backend; then
+  if ! install -m 0755 "$built_bin" "$current_bin" ||
+    ! systemctl daemon-reload || ! systemctl start "$SINGBOX_SERVICE" ||
+    ! wait_for_configured_udp_backend; then
     warn "补丁版 sing-box 启动失败，正在自动回滚。"
     systemctl stop "$SINGBOX_SERVICE" >/dev/null 2>&1 || true
     install -m 0755 "$rollback_bin" "$current_bin"
@@ -1878,7 +2024,7 @@ read_install_values() {
 }
 
 install_or_reconfigure() {
-  local module_path preflight_conf xboard_status=0
+  local module_path preflight_conf standalone_bin xboard_fell_back=0
 
   load_state
   read_install_values
@@ -1929,6 +2075,18 @@ install_or_reconfigure() {
     die "Nginx 配置校验失败，现有分流和节点后端均未修改。"
   fi
 
+  # 构建通过后再撤销旧转发，避免构建失败打断正在运行的服务。
+  case "${UDP_BACKEND:-none}" in
+    xboard)
+      build_patched_xboard
+      ;;
+    singbox)
+      standalone_bin=$(find_standalone_singbox_binary) || die "没有找到 sing-box 可执行文件。"
+      [[ $standalone_bin != *[[:space:]]* ]] || die "sing-box 路径包含空白字符，无法安全处理。"
+      build_patched_standalone_singbox "$standalone_bin"
+      ;;
+  esac
+
   # 先撤销旧转发，保证重新配置时不会残留规则或占用内部端口。
   cleanup_legacy_install
   if systemctl is-active --quiet "$APP" 2>/dev/null; then
@@ -1950,8 +2108,8 @@ install_or_reconfigure() {
     xboard)
       restore_standalone_singbox
       SINGBOX_BIN_PATH=""
-      install_patched_xboard || xboard_status=$?
-      if (( xboard_status == 2 )); then
+      install_patched_xboard xboard_fell_back
+      if (( xboard_fell_back )); then
         UDP_MODE=none
         UDP_BACKEND=none
         XBOARD_BIN_PATH=""
@@ -1967,15 +2125,12 @@ install_or_reconfigure() {
           rm -f "$preflight_conf"
           die "回退 TCP 后的 Nginx 配置校验失败。"
         fi
-      elif (( xboard_status != 0 )); then
-        rm -f "$preflight_conf"
-        die "xboard-node HY2 协议确认失败。"
       fi
       ;;
     singbox)
       restore_xboard_node
       XBOARD_BIN_PATH=""
-      install_patched_standalone_singbox
+      install_patched_standalone_singbox "$standalone_bin"
       ;;
     *)
       restore_xboard_node
