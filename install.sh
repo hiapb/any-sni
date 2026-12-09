@@ -37,6 +37,8 @@ SINGBOX_CONFIG_FILE="/etc/sing-box/config.json"
 STANDALONE_SINGBOX_VERSION="1.13.15"
 STANDALONE_SINGBOX_ARCHIVE_SHA256="b43456c0cb2d4d7b81664010b2149a35ed6e3f6c245d78bcc7caf27c46eca816"
 STANDALONE_SINGBOX_SOURCE_DIR="/usr/local/src/${APP}-standalone-sing-box"
+SING_QUIC_SOURCE_DIR="/usr/local/src/${APP}-sing-quic"
+QUIC_GO_SOURCE_DIR="/usr/local/src/${APP}-quic-go"
 STANDALONE_SINGBOX_BACKUP_BIN="${BASE_DIR}/sing-box.original"
 STANDALONE_SINGBOX_PATCH_STATE="${BASE_DIR}/sing-box-patch.env"
 STANDALONE_SINGBOX_DROPIN_DIR="/etc/systemd/system/${SINGBOX_SERVICE}.d"
@@ -704,6 +706,7 @@ build_patched_xboard() {
 
   patch --batch --forward -d "$SINGBOX_SOURCE_DIR" -p1 <"${tmp_dir}/sing-box-sni-guard.patch"
   patch --batch --forward -d "$XBOARD_SOURCE_DIR" -p1 <"${tmp_dir}/xboard-node-sni-guard.patch"
+  prepare_quic_traffic_patches "$SINGBOX_SOURCE_DIR"
 
   mkdir -p "$CACHE_DIR/mod" "$CACHE_DIR/build"
   (
@@ -715,7 +718,9 @@ build_patched_xboard() {
   (
     cd "$XBOARD_SOURCE_DIR"
     GOTOOLCHAIN=local "$GO_BIN" mod edit \
-      -replace="github.com/sagernet/sing-box=${SINGBOX_SOURCE_DIR}"
+      -replace="github.com/sagernet/sing-box=${SINGBOX_SOURCE_DIR}" \
+      -replace="github.com/sagernet/sing-quic=${SING_QUIC_SOURCE_DIR}" \
+      -replace="github.com/sagernet/quic-go=${QUIC_GO_SOURCE_DIR}"
     CGO_ENABLED=0 GOTOOLCHAIN=local \
       GOMODCACHE="$CACHE_DIR/mod" GOCACHE="$CACHE_DIR/build" \
       "$GO_BIN" test ./internal/kernel/singbox
@@ -872,7 +877,7 @@ restore_xboard_node() {
   fi
   rm -f "$XBOARD_PATCH_STATE" "$XBOARD_BACKUP_BIN"
   rm -f "${XBOARD_HY2_MARKER_PREFIX}-"*.ready
-  rm -rf "$XBOARD_SOURCE_DIR" "$SINGBOX_SOURCE_DIR"
+  rm -rf "$XBOARD_SOURCE_DIR" "$SINGBOX_SOURCE_DIR" "$SING_QUIC_SOURCE_DIR" "$QUIC_GO_SOURCE_DIR"
 }
 
 find_standalone_singbox_binary() {
@@ -1053,6 +1058,289 @@ PATCH
   chmod 0600 "$patch_file"
 }
 
+write_quic_traffic_patches() {
+  local quic_patch=$1 sing_quic_patch=$2
+  cat >"$quic_patch" <<'PATCH'
+--- a/packet_packer.go
++++ b/packet_packer.go
+@@ -6,6 +6,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"math/rand/v2"
++	"sync/atomic"
+ 
+ 	"github.com/sagernet/quic-go/internal/ackhandler"
+ 	"github.com/sagernet/quic-go/internal/handshake"
+@@ -141,4 +142,8 @@
+ 	numNonAckElicitingAcks int
+ 
+ 	peekTimes int
++
++	adaptiveTrafficPadding atomic.Bool
++	trafficPaddingBudget   protocol.ByteCount
++	trafficRand            rand.Rand
+ }
+@@ -158,5 +163,7 @@
+ ) *packetPacker {
+ 	var b [16]byte
+ 	_, _ = crand.Read(b[:])
++	var paddingSeed [16]byte
++	_, _ = crand.Read(paddingSeed[:])
+ 
+ 	return &packetPacker{
+@@ -171,5 +178,6 @@
+ 		framer:              framer,
+ 		acks:                acks,
+ 		rand:                *rand.New(rand.NewPCG(binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:]))),
++		trafficRand:         *rand.New(rand.NewPCG(binary.BigEndian.Uint64(paddingSeed[:8]), binary.BigEndian.Uint64(paddingSeed[8:]))),
+ 		pnManager:           packetNumberManager,
+ 	}
+@@ -341,6 +345,8 @@
+ 		initialPayload, handshakePayload, zeroRTTPayload, oneRTTPayload payload
+ 		oneRTTPacketNumber                                              protocol.PacketNumber
+ 		oneRTTPacketNumberLen                                           protocol.PacketNumberLen
++		oneRTTPadding                                                   protocol.ByteCount
++		oneRTTMaxSize                                                   protocol.ByteCount
+ 	)
+ 	// Try packing an Initial packet.
+ 	initialSealer, err := p.cryptoSetup.GetInitialSealer()
+@@ -402,9 +408,12 @@
+ 			connID = p.getDestConnID()
+ 			oneRTTPacketNumber, oneRTTPacketNumberLen = p.pnManager.PeekPacketNumber(protocol.Encryption1RTT)
+ 			hdrLen := wire.ShortHeaderLen(connID, oneRTTPacketNumberLen)
+-			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, maxSize-size, onlyAck, now, v)
++			oneRTTMaxSize = maxSize - size
++			oneRTTPayload = p.maybeGetShortHeaderPacket(oneRTTSealer, hdrLen, oneRTTMaxSize, onlyAck, now, v)
+ 			if oneRTTPayload.length > 0 {
+-				size += p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
++				packetSize := p.shortHeaderPacketLength(connID, oneRTTPacketNumberLen, oneRTTPayload) + protocol.ByteCount(oneRTTSealer.Overhead())
++				oneRTTPadding = p.adaptivePadding(oneRTTPayload, packetSize, oneRTTMaxSize)
++				size += packetSize + oneRTTPadding
+ 			}
+ 		} else if p.perspective == protocol.PerspectiveClient && !onlyAck { // 0-RTT packets can't contain ACK frames
+ 			var err error
+@@ -455,7 +464,7 @@
+ 		}
+ 		packet.longHdrPackets = append(packet.longHdrPackets, longHdrPacket)
+ 	} else if oneRTTPayload.length > 0 {
+-		shp, err := p.appendShortHeaderPacket(buffer, connID, oneRTTPacketNumber, oneRTTPacketNumberLen, kp, oneRTTPayload, 0, maxSize, oneRTTSealer, false, v)
++		shp, err := p.appendShortHeaderPacket(buffer, connID, oneRTTPacketNumber, oneRTTPacketNumberLen, kp, oneRTTPayload, oneRTTPadding, oneRTTMaxSize, oneRTTSealer, false, v)
+ 		if err != nil {
+ 			buffer.Release()
+ 			return nil, err
+@@ -498,11 +507,68 @@
+ 		return shortHeaderPacket{}, errNothingToPack
+ 	}
+ 	kp := sealer.KeyPhase()
++	packetSize := p.shortHeaderPacketLength(connID, pnLen, pl) + protocol.ByteCount(sealer.Overhead())
++	padding := p.adaptivePadding(pl, packetSize, maxPacketSize)
++	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, padding, maxPacketSize, sealer, false, v)
+ 
+-	return p.appendShortHeaderPacket(buf, connID, pn, pnLen, kp, pl, 0, maxPacketSize, sealer, false, v)
+ }
+ 
++func (p *packetPacker) enableAdaptiveTrafficPadding() {
++	p.adaptiveTrafficPadding.Store(true)
++}
++
++func (p *packetPacker) adaptivePadding(pl payload, packetSize, maxPacketSize protocol.ByteCount) protocol.ByteCount {
++	if !p.adaptiveTrafficPadding.Load() || p.perspective != protocol.PerspectiveServer || packetSize >= maxPacketSize {
++		return 0
++	}
++	if len(pl.streamFrames) == 0 && !containsDatagramFrame(pl.frames) {
++		return 0
++	}
++	if pl.length > 700 || pl.length == 0 {
++		return 0
++	}
++
++	p.trafficPaddingBudget += pl.length / 20
++	if p.trafficPaddingBudget > 1200 {
++		p.trafficPaddingBudget = 1200
++	}
++	if p.trafficRand.IntN(100) >= 40 {
++		return 0
++	}
++
++	available := maxPacketSize - packetSize
++	targets := [...]protocol.ByteCount{
++		maxPacketSize * 5 / 8,
++		maxPacketSize * 3 / 4,
++		maxPacketSize * 7 / 8,
++		maxPacketSize,
++	}
++	target := targets[p.trafficRand.IntN(len(targets))]
++	if target <= packetSize {
++		return 0
++	}
++
++	padding := target - packetSize
++	if padding > available {
++		padding = available
++	}
++	if padding > p.trafficPaddingBudget {
++		padding = p.trafficPaddingBudget
++	}
++	p.trafficPaddingBudget -= padding
++	return padding
++}
++
++func containsDatagramFrame(frames []ackhandler.Frame) bool {
++	for _, frame := range frames {
++		if _, ok := frame.Frame.(*wire.DatagramFrame); ok {
++			return true
++		}
++	}
++	return false
++}
++
+ func (p *packetPacker) maybeGetCryptoPacket(
+ 	maxPacketSize protocol.ByteCount,
+ 	encLevel protocol.EncryptionLevel,
+ 	now monotime.Time,
+--- a/connection.go
++++ b/connection.go
+@@ -230,6 +230,15 @@
+ 	logger    utils.Logger
+ }
+ 
++// EnableAdaptiveTrafficPadding enables bounded QUIC padding for application
++// data sent by this connection. It is intended to be called after protocol
++// authentication succeeds.
++func (c *Conn) EnableAdaptiveTrafficPadding() {
++	if packer, ok := c.packer.(*packetPacker); ok {
++		packer.enableAdaptiveTrafficPadding()
++	}
++}
++
+ var _ streamSender = &Conn{}
+ 
+ type connTestHooks struct {
+PATCH
+  cat >"$sing_quic_patch" <<'PATCH'
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -229,6 +229,7 @@
+ 			RxAuto:     rxAuto,
+ 		})
+ 		w.WriteHeader(protocol.StatusAuthOK)
++		s.quicConn.EnableAdaptiveTrafficPadding()
+ 		if s.ctx.Done() != nil {
+ 			go func() {
+ 				select {
+PATCH
+}
+
+prepare_quic_traffic_patches() {
+  local singbox_source=$1 quic_patch sing_quic_patch
+  local module_cache sing_quic_version quic_go_version
+  quic_patch=$(mktemp)
+  sing_quic_patch=$(mktemp)
+
+  mkdir -p "$CACHE_DIR/mod"
+  sing_quic_version=$(cd "$singbox_source" && GOTOOLCHAIN=local \
+    GOMODCACHE="$CACHE_DIR/mod" "$GO_BIN" list -m -f '{{.Version}}' github.com/sagernet/sing-quic)
+  quic_go_version=$(cd "$singbox_source" && GOTOOLCHAIN=local \
+    GOMODCACHE="$CACHE_DIR/mod" "$GO_BIN" list -m -f '{{.Version}}' github.com/sagernet/quic-go)
+  (
+    cd "$singbox_source"
+    GOTOOLCHAIN=local GOMODCACHE="$CACHE_DIR/mod" \
+      "$GO_BIN" mod download \
+        "github.com/sagernet/sing-quic@${sing_quic_version}" \
+        "github.com/sagernet/quic-go@${quic_go_version}"
+  )
+  module_cache="$CACHE_DIR/mod/github.com/sagernet"
+  rm -rf "$SING_QUIC_SOURCE_DIR" "$QUIC_GO_SOURCE_DIR"
+  mkdir -p "$SING_QUIC_SOURCE_DIR" "$QUIC_GO_SOURCE_DIR"
+  cp -a "${module_cache}/sing-quic@${sing_quic_version}/." "$SING_QUIC_SOURCE_DIR/"
+  cp -a "${module_cache}/quic-go@${quic_go_version}/." "$QUIC_GO_SOURCE_DIR/"
+  chmod -R u+w "$SING_QUIC_SOURCE_DIR" "$QUIC_GO_SOURCE_DIR"
+
+  write_quic_traffic_patches "$quic_patch" "$sing_quic_patch"
+  patch --batch --forward -d "$QUIC_GO_SOURCE_DIR" -p1 <"$quic_patch"
+  patch --batch --forward -d "$SING_QUIC_SOURCE_DIR" -p1 <"$sing_quic_patch"
+  rm -f "$quic_patch" "$sing_quic_patch"
+
+  cat >"${QUIC_GO_SOURCE_DIR}/adaptive_padding_test.go" <<'EOF'
+package quic
+
+import (
+	"math/rand/v2"
+	"testing"
+
+	"github.com/sagernet/quic-go/internal/ackhandler"
+	"github.com/sagernet/quic-go/internal/protocol"
+)
+
+func TestAdaptivePaddingIsServerOnlyAndBudgeted(t *testing.T) {
+	newPacker := func(perspective protocol.Perspective, enabled bool) *packetPacker {
+		packer := &packetPacker{
+			perspective: perspective,
+			rand:        *rand.New(rand.NewPCG(1, 2)),
+			trafficRand: *rand.New(rand.NewPCG(3, 4)),
+		}
+		if enabled {
+			packer.enableAdaptiveTrafficPadding()
+		}
+		return packer
+	}
+
+	data := payload{streamFrames: []ackhandler.StreamFrame{{}}, length: 200}
+	server := newPacker(protocol.PerspectiveServer, true)
+	var totalPadding protocol.ByteCount
+	for range 100 {
+		padding := server.adaptivePadding(data, 500, 1200)
+		if padding > 700 {
+			t.Fatalf("padding %d exceeded available packet space", padding)
+		}
+		totalPadding += padding
+	}
+	if totalPadding > 1000 {
+		t.Fatalf("padding budget exceeded 5%% of application data: %d", totalPadding)
+	}
+
+	client := newPacker(protocol.PerspectiveClient, true)
+	if padding := client.adaptivePadding(data, 500, 1200); padding != 0 {
+		t.Fatalf("client packet was padded by server policy: %d", padding)
+	}
+
+	disabled := newPacker(protocol.PerspectiveServer, false)
+	if padding := disabled.adaptivePadding(data, 500, 1200); padding != 0 {
+		t.Fatalf("disabled policy padded packet: %d", padding)
+	}
+
+	ackOnly := newPacker(protocol.PerspectiveServer, true)
+	if padding := ackOnly.adaptivePadding(payload{length: 20}, 100, 1200); padding != 0 {
+		t.Fatalf("ACK-only packet was padded: %d", padding)
+	}
+}
+EOF
+
+  (
+    cd "$SING_QUIC_SOURCE_DIR"
+    GOTOOLCHAIN=local "$GO_BIN" mod edit \
+      -replace="github.com/sagernet/quic-go=${QUIC_GO_SOURCE_DIR}"
+  )
+  (
+    cd "$singbox_source"
+    GOTOOLCHAIN=local "$GO_BIN" mod edit \
+      -replace="github.com/sagernet/sing-quic=${SING_QUIC_SOURCE_DIR}" \
+      -replace="github.com/sagernet/quic-go=${QUIC_GO_SOURCE_DIR}"
+  )
+  (
+    cd "$QUIC_GO_SOURCE_DIR"
+    CGO_ENABLED=0 GOTOOLCHAIN=local \
+      GOMODCACHE="$CACHE_DIR/mod" GOCACHE="$CACHE_DIR/build" \
+      "$GO_BIN" test ./...
+  )
+  (
+    cd "$SING_QUIC_SOURCE_DIR"
+    CGO_ENABLED=0 GOTOOLCHAIN=local \
+      GOMODCACHE="$CACHE_DIR/mod" GOCACHE="$CACHE_DIR/build" \
+      "$GO_BIN" test ./hysteria2
+  )
+}
+
 build_patched_standalone_singbox() {
   local current_bin=$1 tmp_dir archive output build_tags
   local GOPROXY=${GOPROXY:-}
@@ -1075,6 +1363,7 @@ build_patched_standalone_singbox() {
     "$archive"
   patch --batch --forward -d "$STANDALONE_SINGBOX_SOURCE_DIR" -p1 \
     <"${tmp_dir}/sing-box-sni-guard.patch"
+  prepare_quic_traffic_patches "$STANDALONE_SINGBOX_SOURCE_DIR"
 
   build_tags=$("$GO_BIN" version -m "$current_bin" 2>/dev/null |
     sed -n 's/^[[:space:]]*build[[:space:]]*-tags=//p' | head -n 1)
@@ -1230,7 +1519,7 @@ restore_standalone_singbox() {
     fi
   fi
   rm -f "$STANDALONE_SINGBOX_PATCH_STATE" "$STANDALONE_SINGBOX_BACKUP_BIN"
-  rm -rf "$STANDALONE_SINGBOX_SOURCE_DIR"
+  rm -rf "$STANDALONE_SINGBOX_SOURCE_DIR" "$SING_QUIC_SOURCE_DIR" "$QUIC_GO_SOURCE_DIR"
 }
 
 write_nginx_config() {
