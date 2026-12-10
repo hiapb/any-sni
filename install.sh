@@ -7,6 +7,7 @@ LEGACY_APP="anytls-sni"
 BASE_DIR="/etc/${APP}"
 STATE_FILE="${BASE_DIR}/state.env"
 NGINX_CONF="${BASE_DIR}/nginx.conf"
+NGINX_REJECT_SOCKET="/run/${APP}-reject.sock"
 FW_HELPER="/usr/local/sbin/${APP}-fw"
 SERVICE_FILE="/etc/systemd/system/${APP}.service"
 QUIC_APP="${APP}-quic"
@@ -1712,7 +1713,7 @@ events {
 stream {
     map \$ssl_preread_server_name \$selected_backend {
         "${FAKE_SNI}" tls_backend;
-        default       cover_backend;
+        default       reject_backend;
     }
 
     log_format sni_route '\$time_iso8601 client=\$remote_addr:\$remote_port sni="\$ssl_preread_server_name" route=\$selected_backend status=\$status sent=\$bytes_sent received=\$bytes_received time=\$session_time';
@@ -1722,12 +1723,17 @@ stream {
         server 127.0.0.1:${NODE_PORT};
     }
 
-    upstream cover_backend {
-        server ${FAKE_SNI}:443;
+    upstream reject_backend {
+        server unix:${NGINX_REJECT_SOCKET};
     }
 
     upstream hy2_backend {
         server 127.0.0.1:${NODE_PORT};
+    }
+
+    server {
+        listen unix:${NGINX_REJECT_SOCKET};
+        return "";
     }
 
     server {
@@ -1736,6 +1742,7 @@ ${ipv6_listen}
 
         access_log ${LOG_DIR}/access.log sni_route;
         ssl_preread on;
+        preread_timeout 15s;
         proxy_pass \$selected_backend;
         proxy_connect_timeout 5s;
         proxy_timeout 1h;
@@ -1860,10 +1867,13 @@ EOF
 
 write_service() {
   local nginx_bin udp_service=""
-  nginx_bin=$(command -v nginx)
+  nginx_bin=$(command -v nginx) || return 1
   local node_dependency=""
   if [[ $UDP_MODE != none ]]; then
-    udp_service=$(udp_backend_service) || die "UDP 后端服务状态无效。"
+    udp_service=$(udp_backend_service) || {
+      warn "UDP 后端服务状态无效。"
+      return 1
+    }
     node_dependency="After=${udp_service}"
     node_dependency+=$'\nWants='"${udp_service}"
   fi
@@ -1877,10 +1887,12 @@ ${node_dependency}
 
 [Service]
 Type=simple
+ExecStartPre=/bin/rm -f ${NGINX_REJECT_SOCKET}
 ExecStartPre=${nginx_bin} -t -c ${NGINX_CONF} -p ${BASE_DIR}/
 ExecStartPre=${FW_HELPER} start
 ExecStart=${nginx_bin} -c ${NGINX_CONF} -p ${BASE_DIR}/ -g "daemon off;"
 ExecReload=/bin/kill -HUP \$MAINPID
+ExecStopPost=/bin/rm -f ${NGINX_REJECT_SOCKET}
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=1048576
@@ -1890,6 +1902,54 @@ StandardError=null
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+wait_for_nginx_frontend() {
+  local require_reject_socket=$1 attempt pid
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    pid=$(systemctl show --property MainPID --value "$APP" 2>/dev/null || true)
+    if systemctl is-active --quiet "$APP" &&
+      [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+      ss -H -ltnp "sport = :${PROXY_PORT}" 2>/dev/null | grep -E "pid=${pid}," >/dev/null &&
+      { [[ $UDP_MODE == none ]] ||
+        ss -H -lunp "sport = :${PROXY_PORT}" 2>/dev/null | grep -E "pid=${pid}," >/dev/null; } &&
+      { [[ $require_reject_socket == no ]] ||
+        ss -H -lxnp 2>/dev/null | grep -F " $NGINX_REJECT_SOCKET " |
+          grep -E "pid=${pid}," >/dev/null; }; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+upgrade_nginx_default_route() {
+  local preflight_conf=$1 backup_dir
+  backup_dir=$(mktemp -d "${BASE_DIR}/.nginx-backup.XXXXXX")
+  cp -p "$NGINX_CONF" "$backup_dir/nginx.conf"
+  cp -p "$SERVICE_FILE" "$backup_dir/service"
+
+  if systemctl stop "$APP" &&
+    install -m 0644 "$preflight_conf" "$NGINX_CONF" &&
+    write_service && systemctl daemon-reload &&
+    systemctl start "$APP" && wait_for_nginx_frontend yes; then
+    rm -f "$preflight_conf" "$backup_dir/nginx.conf" "$backup_dir/service"
+    rmdir "$backup_dir"
+    ok "已更新 Nginx 的未匹配 SNI 处理。"
+    return
+  fi
+
+  warn "新版 Nginx 入口未能启动，正在恢复原配置。"
+  if systemctl stop "$APP" &&
+    cp -p "$backup_dir/nginx.conf" "$NGINX_CONF" &&
+    cp -p "$backup_dir/service" "$SERVICE_FILE" &&
+    systemctl daemon-reload &&
+    systemctl start "$APP" && wait_for_nginx_frontend no; then
+    rm -f "$preflight_conf" "$backup_dir/nginx.conf" "$backup_dir/service"
+    rmdir "$backup_dir"
+    die "新版 Nginx 入口未生效，原配置和监听已恢复。"
+  fi
+  die "Nginx 入口自动恢复失败，原配置备份位于 ${backup_dir}。"
 }
 
 read_sni_value() {
@@ -2025,8 +2085,14 @@ read_install_values() {
 
 install_or_reconfigure() {
   local module_path preflight_conf standalone_bin xboard_fell_back=0
+  local old_node_port old_proxy_port old_sni old_udp_mode old_udp_backend
 
   load_state
+  old_node_port=$NODE_PORT
+  old_proxy_port=$PROXY_PORT
+  old_sni=$FAKE_SNI
+  old_udp_mode=$UDP_MODE
+  old_udp_backend=$UDP_BACKEND
   read_install_values
 
   printf '\n准备应用以下配置：\n'
@@ -2073,6 +2139,26 @@ install_or_reconfigure() {
   if ! nginx -t -c "$preflight_conf" -p "$BASE_DIR/"; then
     rm -f "$preflight_conf"
     die "Nginx 配置校验失败，现有分流和节点后端均未修改。"
+  fi
+
+  # 只升级现有入口的默认路由，避免为这次修改重启 HY2 后端。
+  if [[ $NODE_PORT == "$old_node_port" && $PROXY_PORT == "$old_proxy_port" &&
+    $FAKE_SNI == "$old_sni" && $UDP_MODE == "$old_udp_mode" &&
+    $UDP_BACKEND == "$old_udp_backend" && -f $STATE_FILE && -f $SERVICE_FILE &&
+    -x $FW_HELPER && -f $NGINX_CONF ]] &&
+    systemctl is-active --quiet "$APP"; then
+    if grep -Eq '^[[:space:]]*default[[:space:]]+(cover_backend|reject_backend);' "$NGINX_CONF"; then
+      if cmp -s "$preflight_conf" "$NGINX_CONF" &&
+        grep -Fxq "ExecStartPre=/bin/rm -f ${NGINX_REJECT_SOCKET}" "$SERVICE_FILE" &&
+        grep -Fxq "ExecStopPost=/bin/rm -f ${NGINX_REJECT_SOCKET}" "$SERVICE_FILE" &&
+        wait_for_nginx_frontend yes; then
+        rm -f "$preflight_conf"
+        info "Nginx 未匹配 SNI 入口已经按当前方案运行。"
+        return
+      fi
+      upgrade_nginx_default_route "$preflight_conf"
+      return
+    fi
   fi
 
   # 构建通过后再撤销旧转发，避免构建失败打断正在运行的服务。
@@ -2149,7 +2235,7 @@ install_or_reconfigure() {
   write_state
   systemctl daemon-reload
   systemctl enable --now "$APP"
-  systemctl is-active --quiet "$APP" || die "服务启动失败，请运行 systemctl status ${APP} 检查状态。"
+  wait_for_nginx_frontend yes || die "入口未正常监听，请运行 systemctl status ${APP} 检查状态。"
 
   printf '\n'
   ok "安装/配置完成。"
