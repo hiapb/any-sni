@@ -41,6 +41,7 @@ STANDALONE_SINGBOX_SOURCE_DIR="/usr/local/src/${APP}-standalone-sing-box"
 SING_QUIC_SOURCE_DIR="/usr/local/src/${APP}-sing-quic"
 QUIC_GO_SOURCE_DIR="/usr/local/src/${APP}-quic-go"
 HY2_PATCH_REVISION=2
+HY2_PREBUILT=0
 STANDALONE_SINGBOX_BACKUP_BIN="${BASE_DIR}/sing-box.original"
 STANDALONE_SINGBOX_PATCH_STATE="${BASE_DIR}/sing-box-patch.env"
 STANDALONE_SINGBOX_DROPIN_DIR="/etc/systemd/system/${SINGBOX_SERVICE}.d"
@@ -83,12 +84,12 @@ valid_hostname() {
 
 tcp_port_is_listening() {
   command -v ss >/dev/null 2>&1 || return 1
-  ss -H -ltn "sport = :$1" 2>/dev/null | grep -q .
+  ss -H -ltn "sport = :$1" 2>/dev/null | grep . >/dev/null
 }
 
 udp_port_is_listening() {
   command -v ss >/dev/null 2>&1 || return 1
-  ss -H -lnu "sport = :$1" 2>/dev/null | grep -q .
+  ss -H -lnu "sport = :$1" 2>/dev/null | grep . >/dev/null
 }
 
 service_owns_udp_port() {
@@ -253,6 +254,7 @@ ensure_go() {
   fi
 
   local arch archive checksum filename download_url downloaded=0 network_mode
+  local -a network_args
   case "$(uname -m)" in
     x86_64|amd64) arch=amd64; checksum=5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053 ;;
     aarch64|arm64) arch=arm64; checksum=fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49 ;;
@@ -261,39 +263,40 @@ ensure_go() {
   command -v curl >/dev/null 2>&1 || die "缺少 curl，无法下载 Go 工具链。"
   command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum，无法校验 Go 工具链。"
   command -v tar >/dev/null 2>&1 || die "缺少 tar，无法解压 Go 工具链。"
-  GO_TMP_DIR=$(mktemp -d)
+  mkdir -p "$(dirname "$GO_TOOLCHAIN_ROOT")"
+  GO_TMP_DIR=$(mktemp -d "$(dirname "$GO_TOOLCHAIN_ROOT")/.go.XXXXXX")
   trap cleanup_go_tmp EXIT
   archive="$GO_TMP_DIR/go${GO_VERSION}.linux-${arch}.tar.gz"
   filename="go${GO_VERSION}.linux-${arch}.tar.gz"
-  info "正在安装 Go ${GO_VERSION}（仅用于构建补丁版 xboard-node）..."
+  info "正在安装 Go ${GO_VERSION}（用于本机编译 HY2 后端）..."
   for network_mode in ipv4 default; do
-    [[ $network_mode == ipv4 ]] && info "优先通过 IPv4 下载 Go 工具链..."
+    network_args=()
+    if [[ $network_mode == ipv4 ]]; then
+      info "优先通过 IPv4 下载 Go 工具链..."
+      network_args=(-4)
+    fi
     for download_url in \
       "https://dl.google.com/go/${filename}" \
       "https://go.dev/dl/${filename}" \
       "https://golang.google.cn/dl/${filename}"; do
-      if [[ $network_mode == ipv4 ]]; then
-        if curl -q -4 -fL --retry 3 --connect-timeout 15 -o "$archive" "$download_url"; then
+      if curl -q "${network_args[@]}" -fL --retry 1 --connect-timeout 15 \
+        --max-time 180 -o "$archive" "$download_url"; then
+        if printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c --status; then
           downloaded=1
+          break 2
         fi
+        warn "Go 工具链 SHA-256 校验失败，正在尝试下一个镜像。"
       else
-        if curl -q -fL --retry 3 --connect-timeout 15 -o "$archive" "$download_url"; then
-          downloaded=1
-        fi
+        info "Go 下载地址不可用，正在尝试下一个镜像..."
       fi
-      if (( downloaded == 1 )); then
-        break 2
-      fi
-      info "Go 下载地址不可用，正在尝试下一个镜像..."
     done
     [[ $network_mode == ipv4 ]] && info "IPv4 下载失败，正在尝试默认网络..."
   done
-  (( downloaded == 1 )) || die "无法下载 Go ${GO_VERSION} 工具链，请检查服务器网络或 DNS。"
-  printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c - >/dev/null
+  (( downloaded == 1 )) || die "未能下载通过校验的 Go ${GO_VERSION} 工具链。"
+  tar -C "$GO_TMP_DIR" -xzf "$archive" || die "Go 工具链解压失败。"
+  go_version_ok "$GO_TMP_DIR/go/bin/go" || die "Go 工具链未能通过版本检查。"
   rm -rf "$GO_TOOLCHAIN_ROOT"
-  mkdir -p "$(dirname "$GO_TOOLCHAIN_ROOT")"
-  tar -C "$(dirname "$GO_TOOLCHAIN_ROOT")" -xzf "$archive"
-  mv "$(dirname "$GO_TOOLCHAIN_ROOT")/go" "$GO_TOOLCHAIN_ROOT"
+  mv "$GO_TMP_DIR/go" "$GO_TOOLCHAIN_ROOT"
   cleanup_go_tmp
   trap - EXIT
   GO_BIN="${GO_TOOLCHAIN_ROOT}/bin/go"
@@ -367,26 +370,24 @@ install_dependencies() {
     command -v curl >/dev/null 2>&1 || packages_needed=1
     command -v sha256sum >/dev/null 2>&1 || packages_needed=1
     command -v tar >/dev/null 2>&1 || packages_needed=1
-    command -v patch >/dev/null 2>&1 || packages_needed=1
   fi
 
   if (( packages_needed == 0 )); then
     info "所需组件已经安装。"
-    [[ $UDP_MODE == none ]] || ensure_go
     return 0
   fi
 
   systemctl is-active --quiet nginx 2>/dev/null && nginx_was_active=1
-  info "正在安装 Nginx Stream、构建工具和网络组件..."
+  info "正在安装 Nginx Stream 和网络组件..."
 
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
-    apt-get install -y nginx libnginx-mod-stream iptables iproute2 logrotate curl ca-certificates tar coreutils patch
+    apt-get install -y nginx libnginx-mod-stream iptables iproute2 logrotate curl ca-certificates tar coreutils
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y nginx nginx-mod-stream iptables iproute logrotate curl ca-certificates tar coreutils patch
+    dnf install -y nginx nginx-mod-stream iptables iproute logrotate curl ca-certificates tar coreutils
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y nginx nginx-mod-stream iptables iproute logrotate curl ca-certificates tar coreutils patch
+    yum install -y nginx nginx-mod-stream iptables iproute logrotate curl ca-certificates tar coreutils
   else
     die "仅支持 apt、dnf 或 yum 软件包管理器。"
   fi
@@ -402,10 +403,26 @@ install_dependencies() {
   command -v ss >/dev/null 2>&1 || die "iproute2 安装失败。"
   command -v logrotate >/dev/null 2>&1 || die "logrotate 安装失败。"
   if [[ $UDP_MODE != none ]]; then
-    command -v patch >/dev/null 2>&1 || die "patch 安装失败。"
-    ensure_go
+    command -v curl >/dev/null 2>&1 || die "缺少 curl，无法下载 HY2 后端。"
+    command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum，无法校验 HY2 后端。"
+    command -v tar >/dev/null 2>&1 || die "缺少 tar，无法解压 HY2 后端。"
   fi
   find_stream_module >/dev/null 2>&1 || die "没有找到 Nginx Stream 模块。"
+}
+
+ensure_hy2_command() {
+  local dependency=$1
+  command -v "$dependency" >/dev/null 2>&1 && return 0
+  info "正在安装 HY2 所需组件 ${dependency}..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update || die "无法更新软件包索引。"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$dependency" || die "${dependency} 安装失败。"
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y "$dependency" || die "${dependency} 安装失败。"
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y "$dependency" || die "${dependency} 安装失败。"
+  fi
+  command -v "$dependency" >/dev/null 2>&1 || die "缺少 HY2 所需组件 ${dependency}。"
 }
 
 write_state() {
@@ -702,8 +719,6 @@ build_patched_xboard() {
     GOPROXY='https://proxy.golang.org|https://goproxy.cn|direct'
   fi
   export GOPROXY
-  ensure_go
-  command -v patch >/dev/null 2>&1 || die "缺少 patch，无法应用 xboard-node 内核补丁。"
   systemctl cat "$XBOARD_SERVICE" >/dev/null 2>&1 ||
     die "没有找到 ${XBOARD_SERVICE}，请先安装并对接 xboard-node。"
 
@@ -762,8 +777,8 @@ build_patched_xboard() {
 write_xboard_dropin() {
   local marker
   marker=$(xboard_hy2_marker_file "$NODE_PORT")
-  mkdir -p "$XBOARD_DROPIN_DIR"
-  cat >"$XBOARD_DROPIN_FILE" <<EOF
+  mkdir -p "$XBOARD_DROPIN_DIR" || return 1
+  cat >"$XBOARD_DROPIN_FILE" <<EOF || return 1
 [Service]
 Environment=XBOARD_HYSTERIA2_SNI_GUARD=${FAKE_SNI}
 Environment=XBOARD_HYSTERIA2_SNI_GUARD_PORT=${NODE_PORT}
@@ -801,32 +816,30 @@ install_patched_xboard() {
   XBOARD_BIN_PATH=$current_bin
 
   built_bin="${XBOARD_SOURCE_DIR}/xboard-node.tls-sni"
-  mkdir -p "$BASE_DIR"
-  current_sha=$(sha256_file "$current_bin")
+  mkdir -p "$BASE_DIR" || die "无法创建 HY2 状态目录。"
+  current_sha=$(sha256_file "$current_bin") || die "无法校验现有 xboard-node。"
   if [[ -r $XBOARD_PATCH_STATE ]]; then
     previous_patched_sha=$(awk -F= '$1 == "PATCHED_SHA256" { print $2; exit }' "$XBOARD_PATCH_STATE")
   fi
   if [[ ! -s $XBOARD_BACKUP_BIN ]]; then
-    install -m 0755 "$current_bin" "$XBOARD_BACKUP_BIN"
+    install -m 0755 "$current_bin" "$XBOARD_BACKUP_BIN" || die "无法备份 xboard-node。"
   elif [[ -n $previous_patched_sha && $current_sha != "$previous_patched_sha" ]]; then
     # 节点管理程序可能已在补丁安装后升级二进制，更新恢复基线。
-    install -m 0755 "$current_bin" "$XBOARD_BACKUP_BIN"
+    install -m 0755 "$current_bin" "$XBOARD_BACKUP_BIN" || die "无法备份 xboard-node。"
   fi
 
-  rollback_bin=$(mktemp)
-  install -m 0755 "$current_bin" "$rollback_bin"
+  rollback_bin=$(mktemp) || die "无法创建 HY2 回滚文件。"
+  install -m 0755 "$current_bin" "$rollback_bin" || die "无法备份当前 HY2 后端。"
   rollback_dropin="${rollback_bin}.dropin"
   if [[ -f $XBOARD_DROPIN_FILE ]]; then
-    cp -a "$XBOARD_DROPIN_FILE" "$rollback_dropin"
+    cp -a "$XBOARD_DROPIN_FILE" "$rollback_dropin" || die "无法备份 xboard-node 服务配置。"
     had_dropin=1
   fi
 
-  write_xboard_dropin
-  systemctl stop "$XBOARD_SERVICE"
+  systemctl stop "$XBOARD_SERVICE" || die "无法停止 xboard-node，备份位于 ${rollback_bin}。"
   marker=$(xboard_hy2_marker_file "$NODE_PORT")
-  rm -f "$marker"
 
-  if ! install -m 0755 "$built_bin" "$current_bin" ||
+  if ! rm -f "$marker" || ! write_xboard_dropin || ! install -m 0755 "$built_bin" "$current_bin" ||
     ! systemctl daemon-reload || ! systemctl start "$XBOARD_SERVICE"; then
     start_status=1
   else
@@ -838,19 +851,23 @@ install_patched_xboard() {
     else
       warn "补丁版 xboard-node 启动失败，正在自动回滚。"
     fi
-    systemctl stop "$XBOARD_SERVICE" >/dev/null 2>&1 || true
-    install -m 0755 "$rollback_bin" "$current_bin"
-    rm -f "$marker"
+    systemctl stop "$XBOARD_SERVICE" || die "无法停止新版 xboard-node，备份位于 ${rollback_bin}。"
+    install -m 0755 "$rollback_bin" "$current_bin" || die "还原 xboard-node 文件失败，备份位于 ${rollback_bin}。"
+    rm -f "$marker" || die "无法清理 HY2 启动标记。"
     if (( had_dropin == 1 )); then
-      install -m 0644 "$rollback_dropin" "$XBOARD_DROPIN_FILE"
+      install -m 0644 "$rollback_dropin" "$XBOARD_DROPIN_FILE" ||
+        die "还原 xboard-node 服务配置失败，备份位于 ${rollback_bin}。"
     else
-      rm -f "$XBOARD_DROPIN_FILE"
+      rm -f "$XBOARD_DROPIN_FILE" || die "无法移除新版 xboard-node 服务配置。"
     fi
-    systemctl daemon-reload
-    if ! systemctl start "$XBOARD_SERVICE"; then
-      die "已还原旧版 xboard-node 文件，但服务启动失败。备份位于 ${rollback_bin}。"
+    systemctl reset-failed "$XBOARD_SERVICE" >/dev/null 2>&1 || true
+    if ! systemctl daemon-reload || ! systemctl start "$XBOARD_SERVICE" || ! wait_for_udp_service "$XBOARD_SERVICE"; then
+      die "已还原旧版 xboard-node 文件，但 UDP 监听恢复失败。备份位于 ${rollback_bin}。"
     fi
     rm -f "$rollback_bin" "$rollback_dropin"
+    if (( HY2_PREBUILT )); then
+      return 1
+    fi
     if (( start_status == 2 )); then
       printf -v "$fallback_result" '%d' 1
       return
@@ -858,17 +875,17 @@ install_patched_xboard() {
     die "补丁版 xboard-node 未能监听 UDP ${NODE_PORT}，原二进制已经恢复。"
   fi
 
-  rm -f "$rollback_bin" "$rollback_dropin"
-  patched_sha=$(sha256_file "$current_bin")
+  patched_sha=$(sha256_file "$current_bin") || die "无法校验已安装文件，备份位于 ${rollback_bin}。"
   umask 077
-  cat >"$XBOARD_PATCH_STATE" <<EOF
+  cat >"$XBOARD_PATCH_STATE" <<EOF || die "无法写入 HY2 状态，备份位于 ${rollback_bin}。"
 XBOARD_BIN_PATH=$current_bin
 PATCHED_SHA256=$patched_sha
 XBOARD_COMMIT=$XBOARD_COMMIT
 SINGBOX_COMMIT=$SINGBOX_COMMIT
 HY2_PATCH_REVISION=$HY2_PATCH_REVISION
 EOF
-  chmod 0600 "$XBOARD_PATCH_STATE"
+  chmod 0600 "$XBOARD_PATCH_STATE" || die "无法设置 HY2 状态文件权限。"
+  rm -f "$rollback_bin" "$rollback_dropin"
   ok "xboard-node 已替换为内核 SNI 校验版本。"
 }
 
@@ -1684,7 +1701,6 @@ build_patched_standalone_singbox() {
     GOPROXY='https://proxy.golang.org|https://goproxy.cn|direct'
   fi
   export GOPROXY
-  ensure_go
   systemctl cat "$SINGBOX_SERVICE" >/dev/null 2>&1 ||
     die "没有找到 ${SINGBOX_SERVICE}。"
 
@@ -1728,8 +1744,8 @@ build_patched_standalone_singbox() {
 }
 
 write_standalone_singbox_dropin() {
-  mkdir -p "$STANDALONE_SINGBOX_DROPIN_DIR"
-  cat >"$STANDALONE_SINGBOX_DROPIN_FILE" <<EOF
+  mkdir -p "$STANDALONE_SINGBOX_DROPIN_DIR" || return 1
+  cat >"$STANDALONE_SINGBOX_DROPIN_FILE" <<EOF || return 1
 [Service]
 Environment=SING_BOX_HYSTERIA2_SNI_GUARD=${FAKE_SNI}
 Environment=SING_BOX_HYSTERIA2_SNI_GUARD_PORT=${NODE_PORT}
@@ -1773,56 +1789,59 @@ install_patched_standalone_singbox() {
   SINGBOX_BIN_PATH=$current_bin
 
   built_bin="${STANDALONE_SINGBOX_SOURCE_DIR}/sing-box.tls-sni"
-  mkdir -p "$BASE_DIR"
-  current_sha=$(sha256_file "$current_bin")
+  mkdir -p "$BASE_DIR" || die "无法创建 HY2 状态目录。"
+  current_sha=$(sha256_file "$current_bin") || die "无法校验现有 sing-box。"
   if [[ -r $STANDALONE_SINGBOX_PATCH_STATE ]]; then
     previous_patched_sha=$(awk -F= '$1 == "PATCHED_SHA256" { print $2; exit }' "$STANDALONE_SINGBOX_PATCH_STATE")
   fi
   if [[ ! -s $STANDALONE_SINGBOX_BACKUP_BIN ]]; then
-    install -m 0755 "$current_bin" "$STANDALONE_SINGBOX_BACKUP_BIN"
+    install -m 0755 "$current_bin" "$STANDALONE_SINGBOX_BACKUP_BIN" || die "无法备份 sing-box。"
   elif [[ -n $previous_patched_sha && $current_sha != "$previous_patched_sha" ]]; then
-    install -m 0755 "$current_bin" "$STANDALONE_SINGBOX_BACKUP_BIN"
+    install -m 0755 "$current_bin" "$STANDALONE_SINGBOX_BACKUP_BIN" || die "无法备份 sing-box。"
   fi
 
-  rollback_bin=$(mktemp)
-  install -m 0755 "$current_bin" "$rollback_bin"
+  rollback_bin=$(mktemp) || die "无法创建 HY2 回滚文件。"
+  install -m 0755 "$current_bin" "$rollback_bin" || die "无法备份当前 HY2 后端。"
   rollback_dropin="${rollback_bin}.dropin"
   if [[ -f $STANDALONE_SINGBOX_DROPIN_FILE ]]; then
-    cp -a "$STANDALONE_SINGBOX_DROPIN_FILE" "$rollback_dropin"
+    cp -a "$STANDALONE_SINGBOX_DROPIN_FILE" "$rollback_dropin" || die "无法备份 sing-box 服务配置。"
     had_dropin=1
   fi
 
-  write_standalone_singbox_dropin
-  systemctl stop "$SINGBOX_SERVICE"
-  if ! install -m 0755 "$built_bin" "$current_bin" ||
+  systemctl stop "$SINGBOX_SERVICE" || die "无法停止 sing-box，备份位于 ${rollback_bin}。"
+  if ! write_standalone_singbox_dropin || ! install -m 0755 "$built_bin" "$current_bin" ||
     ! systemctl daemon-reload || ! systemctl start "$SINGBOX_SERVICE" ||
     ! wait_for_configured_udp_backend; then
     warn "补丁版 sing-box 启动失败，正在自动回滚。"
-    systemctl stop "$SINGBOX_SERVICE" >/dev/null 2>&1 || true
-    install -m 0755 "$rollback_bin" "$current_bin"
+    systemctl stop "$SINGBOX_SERVICE" || die "无法停止新版 sing-box，备份位于 ${rollback_bin}。"
+    install -m 0755 "$rollback_bin" "$current_bin" || die "还原 sing-box 文件失败，备份位于 ${rollback_bin}。"
     if (( had_dropin == 1 )); then
-      install -m 0644 "$rollback_dropin" "$STANDALONE_SINGBOX_DROPIN_FILE"
+      install -m 0644 "$rollback_dropin" "$STANDALONE_SINGBOX_DROPIN_FILE" ||
+        die "还原 sing-box 服务配置失败，备份位于 ${rollback_bin}。"
     else
-      rm -f "$STANDALONE_SINGBOX_DROPIN_FILE"
+      rm -f "$STANDALONE_SINGBOX_DROPIN_FILE" || die "无法移除新版 sing-box 服务配置。"
     fi
-    systemctl daemon-reload
-    if ! systemctl start "$SINGBOX_SERVICE"; then
-      die "已还原旧版 sing-box 文件，但服务启动失败。备份位于 ${rollback_bin}。"
+    systemctl reset-failed "$SINGBOX_SERVICE" >/dev/null 2>&1 || true
+    if ! systemctl daemon-reload || ! systemctl start "$SINGBOX_SERVICE" || ! wait_for_udp_service "$SINGBOX_SERVICE"; then
+      die "已还原旧版 sing-box 文件，但 UDP 监听恢复失败。备份位于 ${rollback_bin}。"
     fi
     rm -f "$rollback_bin" "$rollback_dropin"
+    if (( HY2_PREBUILT )); then
+      return 1
+    fi
     die "补丁版 sing-box 未能监听 UDP ${NODE_PORT}，原二进制已经恢复。"
   fi
 
-  rm -f "$rollback_bin" "$rollback_dropin"
-  patched_sha=$(sha256_file "$current_bin")
+  patched_sha=$(sha256_file "$current_bin") || die "无法校验已安装文件，备份位于 ${rollback_bin}。"
   umask 077
-  cat >"$STANDALONE_SINGBOX_PATCH_STATE" <<EOF
+  cat >"$STANDALONE_SINGBOX_PATCH_STATE" <<EOF || die "无法写入 HY2 状态，备份位于 ${rollback_bin}。"
 SINGBOX_BIN_PATH=$current_bin
 PATCHED_SHA256=$patched_sha
 SINGBOX_VERSION=$STANDALONE_SINGBOX_VERSION
 HY2_PATCH_REVISION=$HY2_PATCH_REVISION
 EOF
-  chmod 0600 "$STANDALONE_SINGBOX_PATCH_STATE"
+  chmod 0600 "$STANDALONE_SINGBOX_PATCH_STATE" || die "无法设置 HY2 状态文件权限。"
+  rm -f "$rollback_bin" "$rollback_dropin"
   ok "sing-box 已替换为 HY2 内核 SNI 校验版本。"
 }
 
@@ -2141,17 +2160,137 @@ upgrade_nginx_default_route() {
   die "Nginx 入口自动恢复失败，原配置备份位于 ${backup_dir}。"
 }
 
+download_prebuilt_hy2() (
+  local backend=$1 output=$2 arch binary version url checksum tmp_dir reported
+  local current_tags package_tags tag pid
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) return 1 ;;
+  esac
+  case "$HY2_PATCH_REVISION/$backend/$arch" in
+    2/xboard/amd64)
+      url=https://file.ooc.pw/f/mWhG/tls-sni-hy2-r2-xboard-node-linux-amd64.tar.gz
+      checksum=04e386a894bf531915dfacc3bcb3c31a338925550932084c048ed762dde36ed4
+      ;;
+    2/xboard/arm64)
+      url=https://file.ooc.pw/f/v9Sm/tls-sni-hy2-r2-xboard-node-linux-arm64.tar.gz
+      checksum=7ee575910980729b1bbf8ec640a8ff588aa61be352333aa111c25a502e5b0e00
+      ;;
+    2/singbox/amd64)
+      url=https://file.ooc.pw/f/zmtP/tls-sni-hy2-r2-sing-box-linux-amd64.tar.gz
+      checksum=b760d3232fa951d4da5eab35d0dc5668a9b3d1db09bc15fa0a1d70cf451ddca5
+      ;;
+    2/singbox/arm64)
+      url=https://file.ooc.pw/f/AeIL/tls-sni-hy2-r2-sing-box-linux-arm64.tar.gz
+      checksum=681027e192daf9b76ab61c55156d9cef0fdda95ecea1c939527806c46879ec32
+      ;;
+    *) return 1 ;;
+  esac
+  case $backend in
+    xboard) binary=xboard-node; version="tls-sni-${XBOARD_COMMIT:0:12}" ;;
+    singbox) binary=sing-box; version="tls-sni-${STANDALONE_SINGBOX_VERSION}" ;;
+  esac
+
+  mkdir -p "$(dirname "$output")" || return 1
+  tmp_dir=$(mktemp -d "$(dirname "$output")/.prebuilt.XXXXXX") || return 1
+  trap 'rm -rf -- "$tmp_dir"' EXIT
+  info "正在下载 ${binary} 的 Linux/${arch} 预编译包..."
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+    --max-time 90 --max-filesize 33554432 --retry 1 --retry-max-time 90 \
+    --output "$tmp_dir/package.tar.gz" "$url" || return 1
+  printf '%s  %s\n' "$checksum" "$tmp_dir/package.tar.gz" |
+    sha256sum --check --status || {
+      warn "HY2 预编译包 SHA-256 校验失败。"
+      return 1
+    }
+  tar -xOzf "$tmp_dir/package.tar.gz" "$binary" >"$tmp_dir/candidate" || return 1
+  chmod 0755 "$tmp_dir/candidate" || return 1
+
+  if [[ $backend == singbox ]]; then
+    reported=$("$tmp_dir/candidate" version) || return 1
+    [[ ${reported%%$'\n'*} == "sing-box version $version" ]] || return 1
+    [[ $reported == *" linux/$arch"$'\n'* ]] || return 1
+    package_tags=$(sed -n 's/^Tags: //p' <<<"$reported") || return 1
+    reported=$("$SINGBOX_BIN_PATH" version) || return 1
+    current_tags=$(sed -n 's/^Tags: //p' <<<"$reported") || return 1
+    if [[ -n $current_tags ]]; then
+      local -a tags
+      IFS=, read -ra tags <<<"${current_tags// /,}" || return 1
+      for tag in "${tags[@]}"; do
+        [[ -z $tag || ,$package_tags, == *",$tag,"* ]] && continue
+        warn "预编译 sing-box 缺少现有构建标签 ${tag}。"
+        return 1
+      done
+    fi
+    pid=$(systemctl show --property MainPID --value "$SINGBOX_SERVICE") || return 1
+    if ! [[ $pid =~ ^[1-9][0-9]*$ ]] || ! cd -- "/proc/${pid}/cwd"; then
+      warn "无法读取运行中的 sing-box 工作目录。"
+      return 1
+    fi
+    if ! SING_BOX_HYSTERIA2_SNI_GUARD="$FAKE_SNI" \
+      SING_BOX_HYSTERIA2_SNI_GUARD_PORT="$NODE_PORT" \
+      "$tmp_dir/candidate" check --disable-color -c "$SINGBOX_CONFIG_FILE"; then
+      warn "预编译 sing-box 未通过当前配置检查。"
+      return 1
+    fi
+  else
+    reported=$("$tmp_dir/candidate" -v) || return 1
+    [[ $reported == "xboard-node $version ("* ]] || return 1
+  fi
+  mv -fT -- "$tmp_dir/candidate" "$output" || return 1
+  ok "${binary} 预编译包已通过校验。"
+)
+
+compile_configured_hy2_backend() {
+  local GOFLAGS="${GOFLAGS:+$GOFLAGS }-p=1" GOMAXPROCS=1
+  export GOFLAGS GOMAXPROCS
+  HY2_PREBUILT=0
+  info "正在本机编译 HY2 后端，使用单并发以降低资源占用。"
+  ensure_hy2_command patch
+  ensure_go
+  case $UDP_BACKEND in
+    xboard) build_patched_xboard ;;
+    singbox) build_patched_standalone_singbox "$SINGBOX_BIN_PATH" ;;
+  esac
+}
+
 build_configured_hy2_backend() {
+  local output
+  HY2_PREBUILT=0
   case $UDP_BACKEND in
     xboard)
-      build_patched_xboard
+      output="${XBOARD_SOURCE_DIR}/xboard-node.tls-sni"
       ;;
     singbox)
       SINGBOX_BIN_PATH=$(find_standalone_singbox_binary) || die "没有找到 sing-box 可执行文件。"
       [[ $SINGBOX_BIN_PATH != *[[:space:]]* ]] || die "sing-box 路径包含空白字符，无法安全处理。"
-      build_patched_standalone_singbox "$SINGBOX_BIN_PATH"
+      output="${STANDALONE_SINGBOX_SOURCE_DIR}/sing-box.tls-sni"
       ;;
+    *) return 0 ;;
   esac
+  if download_prebuilt_hy2 "$UDP_BACKEND" "$output"; then
+    HY2_PREBUILT=1
+    return 0
+  fi
+  warn "HY2 预编译包不可用，自动切换到本机源码编译。"
+  compile_configured_hy2_backend
+}
+
+install_configured_hy2_backend() {
+  local fallback_result=$1
+  while true; do
+    case $UDP_BACKEND in
+      xboard) install_patched_xboard "$fallback_result" && return 0 ;;
+      singbox) install_patched_standalone_singbox "$SINGBOX_BIN_PATH" && return 0 ;;
+      *) return 0 ;;
+    esac
+    if (( HY2_PREBUILT == 0 )); then
+      die "HY2 后端安装失败。"
+    fi
+    warn "预编译版启动失败，旧版 UDP 监听已恢复，自动切换到本机源码编译。"
+    compile_configured_hy2_backend
+  done
 }
 
 read_sni_value() {
@@ -2202,6 +2341,11 @@ read_sni_value() {
 }
 
 detect_install_udp_mode() {
+  if ! command -v jq >/dev/null 2>&1 &&
+    ! service_owns_udp_port "$XBOARD_SERVICE" "$NODE_PORT" &&
+    service_owns_udp_port "$SINGBOX_SERVICE" "$NODE_PORT"; then
+    ensure_hy2_command jq
+  fi
   UDP_BACKEND=$(detect_udp_backend "$NODE_PORT" 2>/dev/null || true)
   case "$UDP_BACKEND" in
     xboard)
@@ -2361,22 +2505,16 @@ install_or_reconfigure() {
       fi
       if [[ $UDP_MODE != none ]] && ! hy2_backend_patch_is_current; then
         build_configured_hy2_backend
-        case $UDP_BACKEND in
-          xboard)
-            install_patched_xboard xboard_fell_back
-            (( xboard_fell_back == 0 )) || die "更新后未确认 HY2，已恢复此前的 xboard-node。"
-            ;;
-          singbox)
-            install_patched_standalone_singbox "$SINGBOX_BIN_PATH"
-            ;;
-        esac
+        install_configured_hy2_backend xboard_fell_back
+        (( xboard_fell_back == 0 )) || die "更新后未确认 HY2，已恢复此前的 xboard-node。"
       fi
       return
     fi
   fi
 
-  # 构建通过后再撤销旧转发，避免构建失败打断正在运行的服务。
+  # 先准备并启动 HY2 后端，保留旧入口供下载、编译和回滚期间使用。
   build_configured_hy2_backend
+  install_configured_hy2_backend xboard_fell_back
 
   # 先撤销旧转发，保证重新配置时不会残留规则或占用内部端口。
   cleanup_legacy_install
@@ -2399,7 +2537,6 @@ install_or_reconfigure() {
     xboard)
       restore_standalone_singbox
       SINGBOX_BIN_PATH=""
-      install_patched_xboard xboard_fell_back
       if (( xboard_fell_back )); then
         UDP_MODE=none
         UDP_BACKEND=none
@@ -2421,7 +2558,6 @@ install_or_reconfigure() {
     singbox)
       restore_xboard_node
       XBOARD_BIN_PATH=""
-      install_patched_standalone_singbox "$SINGBOX_BIN_PATH"
       ;;
     *)
       restore_xboard_node
